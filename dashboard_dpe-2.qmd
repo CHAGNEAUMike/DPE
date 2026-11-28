@@ -1,0 +1,365 @@
+---
+title: "Performance énergétique et consommation d'électricité des logements"
+format:
+  dashboard:
+    theme: [default, custom.scss]
+    embed-resources: true
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r}
+#| output: false
+
+library(DBI); library(duckdb); library(dplyr); library(ggplot2)
+library(gt); library(scales); library(plotly); library(leaflet); library(sf)
+library(sandwich); library(lmtest)
+
+# Couleurs utilisées partout dans le dashboard
+bleu <- "#1F4E79"; orange <- "#E07B39"; gris <- "#6B7280"; bleu_clair <- "#DCE6F1"
+couleurs_dpe <- c(A = "#2E8B57", B = "#7DBB5C", C = "#C9D852", D = "#F2D544",
+                  E = "#F4A93D", F = "#E8743B", G = "#C8352B")
+
+theme_set(theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold", colour = bleu),
+        plot.title.position = "plot",
+        panel.grid.minor = element_blank()))
+
+# ---- Données Enedis : on les lit avec DuckDB sans tout charger en mémoire ----
+con <- dbConnect(duckdb())
+dbExecute(con, "
+  CREATE VIEW enedis AS
+  SELECT \"Année\" AS annee,
+         lpad(CAST(\"Code Commune\" AS VARCHAR), 5, '0') AS commune,
+         \"Nom Commune\" AS nom_commune,
+         \"Nombre de logements\" AS logements,
+         \"Consommation annuelle totale de l'adresse (MWh)\" AS mwh
+  FROM read_csv('consommation-annuelle-residentielle-par-adresse.csv',
+                delim = ';', header = true, types = {'Code Commune': 'VARCHAR'})")
+
+annee <- 2025
+dep_local <- "37"   # Indre-et-Loire
+
+par_dep <- dbGetQuery(con, sprintf("
+  SELECT substr(commune, 1, 2) AS dep, COUNT(*) AS adresses,
+         SUM(logements) AS logements, SUM(mwh) / SUM(logements) AS mwh_logement
+  FROM enedis WHERE annee = %d GROUP BY dep", annee))
+
+communes <- dbGetQuery(con, sprintf("
+  SELECT nom_commune, SUM(logements) AS logements, SUM(mwh) / SUM(logements) AS mwh_logement
+  FROM enedis WHERE annee = %d AND substr(commune, 1, 2) = '%s'
+  GROUP BY nom_commune ORDER BY logements DESC LIMIT 12", annee, dep_local))
+dbDisconnect(con, shutdown = TRUE)
+
+total_logements <- sum(par_dep$logements)
+moyenne_france  <- sum(par_dep$mwh_logement * par_dep$logements) / total_logements
+dep_choisi      <- filter(par_dep, dep == dep_local)
+
+# ---- Fond de carte des départements (téléchargé une seule fois) ----
+fichier_carte <- "data/raw/departements-version-simplifiee.geojson"
+if (!file.exists(fichier_carte)) {
+  dir.create("data/raw", recursive = TRUE, showWarnings = FALSE)
+  download.file(paste0("https://raw.githubusercontent.com/gregoiredavid/",
+                       "france-geojson/master/departements-version-simplifiee.geojson"),
+                fichier_carte, mode = "wb", quiet = TRUE)
+}
+carte <- st_read(fichier_carte, quiet = TRUE) |>
+  left_join(par_dep, by = c("code" = "dep"))
+
+# ---- Base fusionnée (une ligne = une adresse) ----
+f <- read.csv("dpe_enedis_fusionne_exemple.csv",
+              colClasses = c(commune = "character", dep = "character"))
+f$classe <- factor(LETTERS[round(f$score_moyen)], levels = LETTERS[1:7])
+f$log_conso    <- log(f$mwh_par_logement)
+f$log_logts    <- log(f$nlog)
+f$log_surface  <- log(f$surface_moy)
+tout_elec <- filter(f, part_elec == 1)
+
+# Régressions : classe DPE -> log de la consommation par logement
+m1 <- lm(log_conso ~ score_moyen + log_logts + log_surface + part_elec +
+           part_collectif + factor(dep), data = f)
+m2 <- lm(log_conso ~ score_moyen + log_logts + log_surface +
+           part_collectif + factor(dep), data = tout_elec)
+```
+
+# Consommation (Enedis)
+
+## Row {height=28%}
+
+```{r}
+#| content: valuebox
+#| title: "Adresses (2025)"
+list(icon = "geo-alt", color = "primary", value = format(sum(par_dep$adresses), big.mark = " "))
+```
+
+```{r}
+#| content: valuebox
+#| title: "Logements (2025)"
+list(icon = "house", color = "primary", value = format(total_logements, big.mark = " "))
+```
+
+```{r}
+#| content: valuebox
+#| title: "MWh par logement et par an"
+list(icon = "lightning-charge", color = "warning", value = sprintf("%.2f", moyenne_france))
+```
+
+## Row {height=80%}
+
+```{r}
+#| title: "Consommation d'électricité par logement, par département (2025)"
+# Échelle centrée sur la moyenne nationale :
+# vert = en dessous de la moyenne, rouge = au-dessus (3 classes de chaque côté).
+# Les bornes vont exactement du min au max observés : la légende ne déborde pas.
+couleur_na <- "#9CA3AF"   # gris moyen, distinct des bleus pâles comme des oranges pâles
+rng <- range(carte$mwh_logement, na.rm = TRUE)
+bornes <- unique(c(seq(rng[1], moyenne_france, length.out = 4),
+                   seq(moyenne_france, rng[2], length.out = 4)))
+couleurs_carte <- c("#2E8B57", "#7DBB5C", "#C9D852", "#F2D544", "#F4A93D", "#C8352B")
+palette <- colorBin(couleurs_carte, domain = rng, bins = bornes, na.color = couleur_na)
+leaflet(carte) |>
+  addPolygons(fillColor = ~palette(mwh_logement), weight = 1, color = "white",
+              fillOpacity = 0.9,
+              label = ~ifelse(is.na(mwh_logement),
+                              paste0(nom, " : pas de données"),
+                              paste0(nom, " : ", round(mwh_logement, 2), " MWh par logement"))) |>
+  addLegend(pal = palette, values = ~mwh_logement,
+            title = paste0("MWh / logement<br>(moyenne nationale : ", round(moyenne_france, 2), ")"),
+            na.label = "Pas de données", labFormat = labelFormat(digits = 2))
+```
+
+# Indre-et-Loire
+
+## Row {height=20%}
+
+```{r}
+#| content: valuebox
+#| title: "Logements couverts"
+list(icon = "house", color = "primary", value = format(dep_choisi$logements, big.mark = " "))
+```
+
+```{r}
+#| content: valuebox
+#| title: "MWh par logement"
+list(icon = "lightning-charge", color = "warning", value = sprintf("%.2f", dep_choisi$mwh_logement))
+```
+
+```{r}
+#| content: valuebox
+#| title: "Écart à la moyenne nationale"
+list(icon = "arrow-left-right", color = "danger",
+     value = sprintf("%+.1f %%", 100 * (dep_choisi$mwh_logement / moyenne_france - 1)))
+```
+
+## Row {height=80%}
+
+```{r}
+#| title: "Consommation moyenne des 12 plus grands parcs de logements d'Indre-et-Loire (2025)"
+# Hauteur de la colonne = consommation moyenne par logement ; communes classées de la plus
+# à la moins consommatrice ; le nombre de logements référencés est écrit au-dessus de chaque colonne.
+# Couleurs : mêmes classes et mêmes couleurs que la carte (vert sous la moyenne nationale, rouge au-dessus).
+ggplot(communes, aes(reorder(nom_commune, -mwh_logement), mwh_logement, fill = mwh_logement)) +
+  geom_col(width = 0.75, colour = "white") +
+  geom_hline(yintercept = moyenne_france, colour = gris, linetype = "dashed") +
+  geom_text(aes(label = paste0(format(logements, big.mark = " "), "\nlogements")),
+            vjust = -0.3, colour = gris, size = 3.2, lineheight = 0.9) +
+  annotate("text", x = Inf, y = moyenne_france, hjust = 1.05, vjust = -0.6, colour = gris, size = 3.2,
+           label = paste0("Moyenne nationale : ", sprintf("%.2f", moyenne_france), " MWh")) +
+  scale_fill_stepsn(colours = couleurs_carte, limits = range(bornes), breaks = bornes[-c(1, length(bornes))],
+                    oob = scales::squish, labels = label_number(accuracy = 0.01),
+                    name = "MWh / logement\n(mêmes classes que\nla carte)") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.18))) +
+  labs(title = "Classement des communes selon leur consommation moyenne par logement",
+       subtitle = "Au-dessus de chaque colonne : nombre de logements référencés par Enedis",
+       x = NULL, y = "MWh par logement et par an") +
+  theme(axis.text.x = element_text(angle = 40, hjust = 1))
+```
+
+# Classes DPE Indre-et-Loire
+
+## Row {height=20%}
+
+```{r}
+#| content: valuebox
+#| title: "DPE d'appartements (échantillon)"
+list(icon = "file-earmark-text", color = "primary", value = format(sum(f$n_dpe), big.mark = " "))
+```
+
+```{r}
+#| content: valuebox
+#| title: "Adresses fusionnées"
+list(icon = "geo-alt", color = "primary", value = format(nrow(f), big.mark = " "))
+```
+
+```{r}
+#| content: valuebox
+#| title: "Adresses classées F ou G (ensemble national)"
+list(icon = "exclamation-triangle", color = "danger",
+     value = percent(mean(f$classe %in% c("F", "G")), accuracy = 0.1))
+```
+
+```{r}
+#| content: valuebox
+#| title: "Adresses classées F ou G (Indre-et-Loire)"
+list(icon = "exclamation-triangle", color = "danger",
+     value = percent(mean(f$classe[f$dep == dep_local] %in% c("F", "G")), accuracy = 0.1))
+```
+
+## Row {height=80%}
+
+```{r}
+#| title: "Classes DPE : Indre-et-Loire comparée à l'ensemble national"
+part_classe <- bind_rows(
+  count(f, classe, .drop = FALSE) |> mutate(territoire = "Ensemble national"),
+  count(filter(f, dep == dep_local), classe, .drop = FALSE) |> mutate(territoire = "Indre-et-Loire")) |>
+  group_by(territoire) |> mutate(part = n / sum(n)) |> ungroup()
+
+ggplot(part_classe, aes(classe, part, fill = territoire)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.7) +
+  scale_fill_manual(values = c("Ensemble national" = gris, "Indre-et-Loire" = orange), name = NULL) +
+  scale_y_continuous(labels = label_percent(accuracy = 1), expand = expansion(mult = c(0, 0.08))) +
+  labs(title = "Part des adresses par classe DPE moyenne",
+       x = "Classe DPE (A = la plus performante, G = la moins performante)",
+       y = "Part des adresses") +
+  theme(legend.position = "top")
+```
+
+```{r}
+#| title: "Chauffage à l'électricité ou autre énergie"
+n_elec <- sum(f$part_elec * f$n_dpe)
+chauffage <- data.frame(mode = c("Électricité", "Autre énergie"),
+                        n = c(n_elec, sum(f$n_dpe) - n_elec))
+plot_ly(chauffage, labels = ~mode, values = ~n, type = "pie", hole = 0.5,
+        marker = list(colors = c(orange, bleu)), textinfo = "label+percent") |>
+  layout(showlegend = FALSE)
+```
+
+# DPE et consommation
+
+```{r}
+#| output: false
+# Valeurs réutilisées dans les textes de conclusion (calculées sur les mêmes modèles que le tableau)
+tout_elec$conv_mwh <- tout_elec$conso_ef_logement / 1000
+correlation <- cor(log(tout_elec$conv_mwh), log(tout_elec$mwh_par_logement))
+effet <- function(modele) {
+  t <- coeftest(modele, vcov = vcovCL(modele, cluster = ~commune))["score_moyen", ]
+  c(est = 100 * t[["Estimate"]], p = t[["Pr(>|t|)"]])
+}
+r1 <- effet(m1); r2 <- effet(m2)
+signif_txt <- function(p) ifelse(p < 0.05, "significatif au seuil de 5 %", "non significatif au seuil de 5 %")
+```
+
+## Column {width=32%}
+
+### Row {height=62%}
+
+```{r}
+#| title: "Consommation d'électricité selon la classe DPE"
+ggplot(f, aes(classe, mwh_par_logement, fill = classe)) +
+  geom_boxplot(outlier.shape = NA, show.legend = FALSE) +
+  scale_fill_manual(values = couleurs_dpe) +
+  coord_cartesian(ylim = c(0, 7.5)) +
+  labs(title = "Pas de gradient net entre les classes",
+       subtitle = "Enedis ne mesure que l'électricité : le type de chauffage brouille la lecture",
+       x = "Classe DPE moyenne de l'adresse", y = "MWh par logement et par an")
+```
+
+### Row {height=38%}
+
+::: {.card title="Lecture et conclusion"}
+**Comment lire ce graphique.** Chaque boîte résume la consommation d'électricité par logement des adresses d'une même classe DPE : le trait central est la médiane et la boîte contient la moitié des adresses (du 1er au 3e quartile). Les valeurs extrêmes sont masquées et l'axe est limité à 7,5 MWh.
+
+**Conclusion.** Si le DPE reflétait la consommation mesurée, les boîtes monteraient régulièrement de A (la plus performante) à G (la moins performante). Ce n'est pas le cas : le DPE évalue l'énergie totale du logement (gaz, fioul, bois, électricité), alors qu'Enedis ne mesure que l'électricité. Un logement mal classé mais chauffé au gaz peut donc consommer peu d'électricité.
+:::
+
+## Column {width=34%}
+
+### Row {height=62%}
+
+```{r}
+#| title: "Consommation conventionnelle (DPE) et mesurée (Enedis)"
+ggplot(tout_elec, aes(conv_mwh, mwh_par_logement)) +
+  geom_point(alpha = 0.25, colour = bleu) +
+  geom_abline(colour = "#C8352B", linetype = "dashed", linewidth = 1) +
+  scale_x_log10(limits = c(0.5, 20)) + scale_y_log10(limits = c(0.3, 15)) +
+  labs(title = "Faible concordance entre estimation et mesure",
+       subtitle = paste0("Adresses tout électriques, corrélation (log) = ", round(correlation, 2),
+                         "\nLigne rouge en tirets : bissectrice (y = x)"),
+       x = "MWh/an par logement (DPE)", y = "MWh/an par logement (Enedis)")
+```
+
+### Row {height=38%}
+
+::: {.card title="Lecture et conclusion"}
+**Comment lire ce graphique.** Chaque point est une adresse entièrement chauffée à l'électricité. L'axe horizontal donne la consommation estimée par le DPE, l'axe vertical la consommation mesurée par Enedis (échelles logarithmiques). La **ligne rouge en tirets est la bissectrice (y = x)** : un point placé dessus a une consommation mesurée égale à l'estimation du DPE, au-dessus elle la dépasse, en dessous elle lui est inférieure.
+
+**Conclusion.** La corrélation (en logarithmes) est de `r round(correlation, 2)`. Les points sont très dispersés autour de la bissectrice au lieu de s'y aligner : l'estimation du DPE, calculée pour un usage standard du logement, prédit mal la consommation réellement mesurée.
+:::
+
+## Column {width=34%}
+
+### Row {height=62%}
+
+```{r}
+#| title: "Régression : classe DPE et consommation par logement"
+# Coefficient de la classe DPE, erreurs-types regroupées par commune
+resume <- function(modele, nom) {
+  test <- coeftest(modele, vcov = vcovCL(modele, cluster = ~commune))["score_moyen", ]
+  data.frame(Modèle = nom, Coefficient = test[["Estimate"]],
+             `Erreur-type` = test[["Std. Error"]], `p-value` = test[["Pr(>|t|)"]],
+             Observations = nobs(modele), check.names = FALSE)
+}
+bind_rows(resume(m1, "Toutes les adresses"),
+          resume(m2, "Adresses tout électriques")) |>
+  gt() |>
+  tab_header(title = md("**Effet d'une classe DPE de plus (A = 1 … G = 7)**"),
+             subtitle = "Variable expliquée : log de la consommation par logement") |>
+  fmt_number(columns = c(Coefficient, `Erreur-type`, `p-value`), decimals = 3) |>
+  fmt_integer(columns = Observations, sep_mark = " ") |>
+  tab_options(table.font.size = "small") |>
+  tab_source_note("Contrôles : logements, surface, chauffage collectif, département. Échantillon d'exemple : résultats non interprétables.")
+```
+
+### Row {height=38%}
+
+::: {.card title="Lecture et conclusion"}
+**Comment lire ce tableau.** Le coefficient mesure l'effet de la classe DPE sur le logarithme de la consommation, toutes choses égales par ailleurs (logements, surface, chauffage collectif, département). Multiplié par 100, il donne la variation approximative de la consommation, en %, quand le logement passe à la classe suivante. La p-value indique si cet effet se distingue de zéro (seuil de 5 %). Les erreurs-types sont regroupées par commune.
+
+**Conclusion.** Pour une classe de plus, la consommation varie de `r sprintf("%+.1f", r1["est"])` % pour toutes les adresses (effet `r signif_txt(r1["p"])`) et de `r sprintf("%+.1f", r2["est"])` % pour les adresses tout électriques (effet `r signif_txt(r2["p"])`). Ces valeurs viennent d'un échantillon d'exemple : à confirmer avec la base complète.
+:::
+
+# Données et auteurs
+
+## Row {height=55%}
+
+```{r}
+#| title: "D'où viennent les données"
+data.frame(
+  Visualisation = c("Cartes et communes", "Classes DPE et chauffage", "DPE et consommation", "Fond de carte"),
+  Source = c(
+    "[Enedis, consommation annuelle résidentielle par adresse](https://opendata.enedis.fr/datasets/consommation-annuelle-residentielle-par-adresse)",
+    "[ADEME, DPE logements existants](https://data.ademe.fr/datasets/dpe03existant)",
+    "Enedis et ADEME, rapprochés par adresse",
+    "[france-geojson](https://github.com/gregoiredavid/france-geojson)")) |>
+  gt() |>
+  fmt_markdown(columns = Source) |>
+  tab_source_note("Données Enedis et ADEME sous Licence Ouverte 2.0.")
+```
+
+## Row {height=45%}
+
+```{r}
+#| title: "Dashboard réalisé par"
+data.frame(Nom = c("Mike Chagneau", "Bafode Guirassy", "Ines Sogoyou", "Debora Houssar"),
+           Formation = "Master 1 Économiste d'entreprise et des marchés — Université de Tours",
+           `Profil LinkedIn` = c("[Mike Chagneau](https://www.linkedin.com/in/mike-chagneau/)",
+                                "[Bafode Guirassy](https://www.linkedin.com/in/bafod%C3%A9-guirassy-9ab1a338b)",
+                                "[Ines Sogoyou](https://www.linkedin.com/)",
+                                "[Debora Houssar](https://www.linkedin.com/)"),
+           check.names = FALSE) |>
+  gt() |>
+  fmt_markdown(columns = `Profil LinkedIn`)
+
+```

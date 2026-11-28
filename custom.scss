@@ -1,0 +1,11 @@
+/*-- scss:defaults --*/
+$orange: #E07B39;                 // orange du dashboard (bande du haut)
+$body-bg: #FCEBDD;                // fond de page : le même orange, très éclairci
+$card-bg: #FFFFFF;                // cartes blanches pour garder les graphiques lisibles
+$navbar-bg: $orange;              // bande du haut
+$navbar-fg: #FFFFFF;              // texte du titre et des onglets
+$navbar-hover-color: #FFE3CF;
+
+/*-- scss:rules --*/
+.navbar { border-bottom: 3px solid darken($orange, 10%); }
+.card { border: 1px solid rgba($orange, 0.25); }
